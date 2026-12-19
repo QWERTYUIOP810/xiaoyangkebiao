@@ -37,3 +37,29 @@ def start_time(slot):
 
 def end_time(slot):
     return PERIODS[slot][1]
+
+
+def slots_for_time_range(start_hhmm, end_hhmm):
+    """把「10:00~11:40」这种考试时间映射成起止节次，找不到就取最近的。"""
+    def to_min(s):
+        h, m = s.split(":")[:2]
+        return int(h) * 60 + int(m)
+
+    st, en = to_min(start_hhmm), to_min(end_hhmm)
+
+    def find(t, is_end):
+        for slot in sorted(PERIODS):
+            a, b = PERIODS[slot]
+            a, b = to_min(a), to_min(b)
+            if is_end:
+                if a < t <= b:
+                    return slot
+            elif a <= t < b:
+                return slot
+        return min(PERIODS, key=lambda s: abs(to_min(PERIODS[s][0]) - t))
+
+    s = find(st, False)
+    e = find(en, True)
+    if e < s:
+        e = s
+    return s, e

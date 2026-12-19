@@ -47,21 +47,46 @@ def _snippet(text, n=200):
 
 
 def login(session, username, password, base=BASE, delay=6.0):
-    """登录并返回同一个 session（cookie 已带上）。"""
+    """登录并返回同一个 session（cookie 已带上）。
+
+    学校夜里偶尔会返回维护页（没有 _csrf），这里重试几次；
+    仍然失败就把页面存到 logs/last_login_page.html 便于排查。
+    """
     url = base + "/eams/loginExt.action"
-    r = session.get(url, timeout=30)
-    r.raise_for_status()
 
-    html = r.text
-    m = re.search(r'name="_csrf"[^>]*value="([^"]+)"', html)
-    if not m:
-        raise LoginError("登录页里找不到 _csrf，系统可能改版了")
-    csrf = m.group(1)
+    html = ""
+    csrf = None
+    salt = None
+    for attempt in range(3):
+        r = session.get(url, timeout=30)
+        r.raise_for_status()
+        html = r.text
 
-    m = re.search(r"CryptoJS\.SHA1\('([^']+)'\s*\+", html)
-    if not m:
-        raise LoginError("登录页里找不到密码盐值，系统可能改版了")
-    salt = m.group(1)
+        m = re.search(r'name="_csrf"[^>]*value="([^"]+)"', html)
+        if m:
+            csrf = m.group(1)
+        m2 = re.search(r"CryptoJS\.SHA1\('([^']+)'\s*\+", html)
+        if m2:
+            salt = m2.group(1)
+
+        if csrf and salt:
+            break
+        if attempt < 2:
+            time.sleep(8)
+
+    if not csrf or not salt:
+        try:
+            import os
+            p = os.path.join(os.path.dirname(__file__), "..", "logs", "last_login_page.html")
+            p = os.path.abspath(p)
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            with open(p, "w", encoding="utf-8") as f:
+                f.write(html)
+        except Exception:
+            pass
+        raise LoginError(
+            "登录页里找不到 _csrf/盐值（页面 %d 字节），可能碰上维护页，已存到 logs/last_login_page.html" % len(html)
+        )
 
     # 东财/金智的防刷：页面渲染后太快提交会被拒绝
     time.sleep(delay)
@@ -120,3 +145,32 @@ def fetch_course_table(session, base=BASE, semester_id=None):
     if "loginExt" in r2.url:
         raise LoginError("会话失效，被踢回登录页")
     return r2.text
+
+
+def fetch_exam_table(session, base=BASE, semester_id=None):
+    """抓「我的课程 → 我的考试」的考试安排表格。
+
+    入口 /eams/stdExamTable.action 只是壳，数据由
+    /eams/stdExamTable!examTable.action?examBatch.id=&semester.id=... 返回；
+    examBatch.id 留空表示所有考试批次。
+    """
+    r = session.get(base + "/eams/stdExamTable.action", timeout=30)
+    r.raise_for_status()
+    if "loginExt" in r.url:
+        raise LoginError("会话失效，被踢回登录页")
+
+    sem = str(semester_id or "")
+    if not sem:
+        m = re.search(r'semesterCalendar\(\{[^}]*value:"(\d+)"', r.text)
+        sem = m.group(1) if m else ""
+
+    params = {"examBatch.id": "", "semester.id": sem}
+    for attempt in range(3):
+        r2 = session.get(base + "/eams/stdExamTable!examTable.action", params=params, timeout=30)
+        r2.raise_for_status()
+        if "loginExt" in r2.url:
+            raise LoginError("会话失效，被踢回登录页")
+        if "请不要过快点击" not in r2.text:
+            return r2.text
+        time.sleep(8)
+    raise LoginError("考试页面返回「请不要过快点击」")

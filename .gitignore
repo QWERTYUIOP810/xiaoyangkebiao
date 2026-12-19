@@ -3,6 +3,8 @@ gate.json
 .env
 .token
 .push_state.json
+.content_state.json
+.exams_cache.json
 logs/
 *.local
 __pycache__/

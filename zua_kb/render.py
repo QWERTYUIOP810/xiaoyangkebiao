@@ -27,7 +27,7 @@ def _course_dict(c):
     }
 
 
-def render_html(courses, term_start, title="郑航课表", gate=None):
+def render_html(courses, term_start, title="郑航课表", gate=None, updated=None, exams=None):
     if isinstance(term_start, str):
         term_start = date.fromisoformat(term_start)
 
@@ -35,9 +35,10 @@ def render_html(courses, term_start, title="郑航课表", gate=None):
         "termStart": term_start.isoformat(),
         "title": title,
         "gate": gate,
-        "updated": datetime.now().strftime("%Y-%m-%d %H:%M"),
+        "updated": updated or datetime.now().strftime("%Y-%m-%d %H:%M"),
         "periods": {str(k): list(v) for k, v in PERIODS.items()},
         "courses": [_course_dict(c) for c in courses],
+        "exams": exams or [],
     }
     payload = json.dumps(data, ensure_ascii=False).replace("</", "<\\/")
     return TEMPLATE.replace("/*__DATA__*/", payload)
@@ -99,6 +100,14 @@ TEMPLATE = r"""<!DOCTYPE html>
          color:var(--danger);margin-left:5px;vertical-align:1px}
   .badge.lab{background:rgba(25,135,84,.12);color:#198754}
   .labitem .cn{border-left:2px solid #198754;padding-left:2px}
+  /* 考试：蓝色填充，和正课/实验区分 */
+  .cls.exam{background:#1a73e8;color:#fff;border-radius:8px;padding:6px 9px;margin:2px 0}
+  .cls.exam .nm{color:#fff}
+  .cls.exam .mt{color:rgba(255,255,255,.9)}
+  .badge.exam{background:rgba(255,255,255,.22);color:#fff}
+  .examitem{background:#1a73e8;color:#fff;border-radius:4px;padding:2px 3px;margin-bottom:2px}
+  .examitem .cn{color:#fff}
+  .examitem .cr{color:rgba(255,255,255,.88)}
 
   .grid-wrap{background:var(--card);border:1px solid var(--line);border-radius:12px;overflow:hidden}
   table{border-collapse:collapse;width:100%;table-layout:fixed}
@@ -172,6 +181,7 @@ TEMPLATE = r"""<!DOCTYPE html>
 
 <main id="main"></main>
 <div class="tip" id="tip"></div>
+<div class="tip" id="pending"></div>
 <div class="tip" id="updated"></div>
 <div class="tip" id="lockwrap" style="display:none"><a href="#" id="lock" style="color:inherit">锁定本页</a></div>
 
@@ -224,9 +234,23 @@ function weeksText(arr){
   return out.join(",")+"周";
 }
 
+function examItems(){
+  return (D.exams || []).filter(function(e){ return e.arranged; }).map(function(e){
+    return {
+      name: e.name, teacher: "", room: e.room, note: e.form || "",
+      weekday: e.weekday, start: e.start, end: e.end, weeks: [e.week],
+      kind: "考试", exam: e
+    };
+  });
+}
+
+function allItems(){
+  return (D.courses || []).concat(examItems());
+}
+
 function listFor(w, wd){
-  return D.courses.filter(c => c.weekday===wd && c.weeks.includes(w))
-                  .sort((a,b)=> a.start-b.start);
+  return allItems().filter(c => c.weekday===wd && c.weeks.includes(w))
+                   .sort((a,b)=> a.start-b.start);
 }
 
 function clashes(arr){
@@ -258,9 +282,14 @@ function renderDay(){
     list.forEach(function(c){
       const idx = items.push(c) - 1;
       const ci = day.indexOf(c);
-      html += '<div class="cls" data-i="'+idx+'">'
-           +  '<div class="nm">'+esc(c.name)+(c.kind?'<span class="badge lab">'+esc(c.kind)+'</span>':'')+(clash.has(ci)?'<span class="badge">冲突</span>':'')+'</div>'
-           +  '<div class="mt">'+esc([c.room, c.teacher].filter(Boolean).join(" · "))+'</div>'
+      const isExam = c.kind === "考试";
+      html += '<div class="cls'+(isExam?' exam':'')+'" data-i="'+idx+'">'
+           +  '<div class="nm">'+esc(c.name)
+           +  (isExam?'<span class="badge exam">考试</span>':(c.kind?'<span class="badge lab">'+esc(c.kind)+'</span>':''))
+           +  (clash.has(ci)?'<span class="badge">冲突</span>':'')+'</div>'
+           +  '<div class="mt">'+esc(isExam
+                 ? [c.exam.room, c.exam.seat ? ("座位 " + c.exam.seat) : "", c.exam.startTime + "–" + c.exam.endTime].filter(Boolean).join(" · ")
+                 : [c.room, c.teacher].filter(Boolean).join(" · "))+'</div>'
            +  '</div>';
     });
     html += '</div></div>';
@@ -294,7 +323,8 @@ function renderWeek(){
       html += '<td class="c'+(isT?" today-col":"")+(list.length?"":" empty")+'">';
       list.forEach(function(c){
         const idx = items.push(c) - 1;
-        html += '<div data-i="'+idx+'"'+(c.kind?' class="labitem"':'')+'><div class="cn">'+esc(c.name)+'</div>'
+        const cls = c.kind === "考试" ? "examitem" : (c.kind ? "labitem" : "");
+        html += '<div data-i="'+idx+'"'+(cls?' class="'+cls+'"':'')+'><div class="cn">'+esc(c.name)+'</div>'
              +  (c.room ? '<div class="cr">'+esc(c.room)+'</div>' : '')
              +  '</div>';
       });
@@ -309,15 +339,10 @@ function renderWeek(){
 
 function render(){
   if (mode === "day") renderDay(); else renderWeek();
-  var up = new Date(String(D.updated).replace(" ", "T"));
-  var days = Math.floor((Date.now() - up.getTime()) / 86400000);
   var el = document.getElementById("updated");
-  if (days >= 2) {
-    el.textContent = "数据更新于 " + D.updated + "（已 " + days + " 天未更新，检查电脑是否开机）";
-    el.style.color = "#dc3545";
-  } else {
-    el.textContent = "数据更新于 " + D.updated;
-  }
+  el.textContent = "课表数据更新于 " + D.updated + "（课表有变化才会更新）";
+  var pend = (D.exams || []).filter(function(e){ return !e.arranged; }).map(function(e){ return e.name; });
+  document.getElementById("pending").textContent = pend.length ? "时间未安排的考试：" + pend.join("、") : "";
   document.getElementById("tabDay").className = mode==="day" ? "on" : "";
   document.getElementById("tabWeek").className = mode==="week" ? "on" : "";
 }
@@ -334,13 +359,26 @@ document.getElementById("main").addEventListener("click", function(e){
   if (!c) return;
   document.getElementById("sName").textContent = c.name;
   const rows = [];
-  if (c.room) rows.push("教室　<b>"+esc(c.room)+"</b>");
-  if (c.note) rows.push("地点　<b>"+esc(c.note)+"</b>");
-  if (c.teacher) rows.push("教师　<b>"+esc(c.teacher)+"</b>");
-  if (c.kind) rows.push("类型　<b>"+esc(c.kind)+"</b>");
-  rows.push("时间　<b>"+D.periods[String(c.start)][0]+" - "+D.periods[String(c.end)][1]+"</b>");
-  rows.push("节次　<b>第"+c.start+"-"+c.end+"节</b>");
-  rows.push("周次　<b>"+weeksText(c.weeks)+"</b>");
+  if (c.kind === "考试" && c.exam) {
+    const e = c.exam;
+    rows.push("类型　<b>考试</b>");
+    if (e.category) rows.push("考试类别　<b>"+esc(e.category)+"</b>");
+    if (e.form) rows.push("考试形式　<b>"+esc(e.form)+"</b>");
+    rows.push("日期　<b>"+esc(e.date)+" "+WD[c.weekday-1]+"</b>");
+    rows.push("时间　<b>"+esc(e.startTime)+" - "+esc(e.endTime)+"</b>");
+    if (e.room) rows.push("考场　<b>"+esc(e.room)+"</b>");
+    if (e.seat) rows.push("座位号　<b>"+esc(e.seat)+"</b>");
+    if (e.status) rows.push("状态　<b>"+esc(e.status)+"</b>");
+    if (e.note) rows.push("备注　<b>"+esc(e.note)+"</b>");
+  } else {
+    if (c.room) rows.push("教室　<b>"+esc(c.room)+"</b>");
+    if (c.note) rows.push("地点　<b>"+esc(c.note)+"</b>");
+    if (c.teacher) rows.push("教师　<b>"+esc(c.teacher)+"</b>");
+    if (c.kind) rows.push("类型　<b>"+esc(c.kind)+"</b>");
+    rows.push("时间　<b>"+D.periods[String(c.start)][0]+" - "+D.periods[String(c.end)][1]+"</b>");
+    rows.push("节次　<b>第"+c.start+"-"+c.end+"节</b>");
+    rows.push("周次　<b>"+weeksText(c.weeks)+"</b>");
+  }
   document.getElementById("sBody").innerHTML = rows.join("<br>");
   document.getElementById("mask").classList.add("on");
   document.getElementById("sheet").classList.add("on");

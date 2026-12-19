@@ -13,19 +13,67 @@
 """
 
 import argparse
+import hashlib
 import json
 import os
 import sys
-from datetime import date
+from datetime import date, datetime
 
 from . import eams
 from .ics import build_ics
-from .parser import Course, parse_course_table
+from .parser import Course, parse_course_table, parse_exam_table
 from .render import render_html
 
 EXTRAS_FILE = os.path.join(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "extras.json"
 )
+CONTENT_STATE = os.path.join(os.path.dirname(EXTRAS_FILE), ".content_state.json")
+EXAMS_CACHE = os.path.join(os.path.dirname(EXTRAS_FILE), ".exams_cache.json")
+
+
+def content_updated(courses, exams=()):
+    """课表内容没变就沿用上次的时间戳，避免每次跑都改页面、都产生提交。"""
+    rows = {
+        json.dumps(
+            [c.name, c.weekday, list(c.slots), sorted(c.weeks), c.teacher, c.room, c.kind],
+            ensure_ascii=False,
+            sort_keys=True,
+        )
+        for c in courses
+    }
+    for e in exams or ():
+        rows.add(
+            json.dumps(
+                [
+                    "EXAM",
+                    e.get("name"), e.get("date"), e.get("startTime"), e.get("endTime"),
+                    e.get("room"), e.get("seat"), e.get("category"), e.get("form"),
+                    e.get("status"), e.get("note"), e.get("arranged"),
+                ],
+                ensure_ascii=False,
+                sort_keys=True,
+            )
+        )
+    sig_src = "\n".join(sorted(rows))
+    sig = hashlib.sha1(sig_src.encode("utf-8")).hexdigest()
+
+    prev = {}
+    if os.path.exists(CONTENT_STATE):
+        try:
+            prev = json.load(open(CONTENT_STATE, encoding="utf-8"))
+        except Exception:
+            prev = {}
+
+    if prev.get("sig") == sig and prev.get("updated"):
+        return prev["updated"]
+
+    now = datetime.now().strftime("%Y-%m-%d %H:%M")
+    try:
+        with open(CONTENT_STATE, "w", encoding="utf-8") as f:
+            json.dump({"sig": sig, "updated": now}, f, ensure_ascii=False)
+    except Exception:
+        pass
+    return now
 
 
 def load_gate():
@@ -49,7 +97,7 @@ def load_extras():
     if not os.path.exists(EXTRAS_FILE):
         return []
     try:
-        data = json.load(open(EXTRAS_FILE, encoding="utf-8"))
+        data = json.load(open(EXTRAS_FILE, encoding="utf-8-sig"))
     except Exception as e:
         print("extras.json 解析失败：%s" % e, file=sys.stderr)
         return []
@@ -71,6 +119,24 @@ def load_extras():
         except Exception as e:
             print("extras.json 有一条记录不对：%s" % e, file=sys.stderr)
     return out
+
+
+def load_exam_cache():
+    if not os.path.exists(EXAMS_CACHE):
+        return []
+    try:
+        data = json.load(open(EXAMS_CACHE, encoding="utf-8-sig"))
+        return data if isinstance(data, list) else []
+    except Exception:
+        return []
+
+
+def save_exam_cache(exams):
+    try:
+        with open(EXAMS_CACHE, "w", encoding="utf-8") as f:
+            json.dump(exams, f, ensure_ascii=False, indent=1)
+    except Exception:
+        pass
 
 
 def load_dotenv(path=".env"):
@@ -108,6 +174,7 @@ def main(argv=None):
 
     if args.demo:
         courses = demo_courses()
+        exams = []
         term = date.fromisoformat(args.term_start) if args.term_start else date(2026, 8, 31)
     else:
         user = os.environ.get("ZUA_USER", "")
@@ -140,9 +207,22 @@ def main(argv=None):
             return 2
         term = date.fromisoformat(args.term_start)
 
+        exams = []
+        try:
+            exam_html = eams.fetch_exam_table(s, base=base)
+            exams = parse_exam_table(exam_html, term_start=term)
+            save_exam_cache(exams)
+            print("考试：共 %d 条，已安排 %d 条" % (
+                len(exams), len([e for e in exams if e.get("arranged")])))
+        except Exception as e:
+            print("考试抓取失败：%s" % e, file=sys.stderr)
+            exams = load_exam_cache()
+            if exams:
+                print("沿用上次缓存的考试数据（%d 条）" % len(exams), file=sys.stderr)
+
     courses = courses + load_extras()
 
-    text = build_ics(courses, term, cal_name=args.cal_name)
+    text = build_ics(courses, term, cal_name=args.cal_name, exams=exams)
     out = args.out
     os.makedirs(os.path.dirname(out) or ".", exist_ok=True)
     with open(out, "w", encoding="utf-8", newline="") as f:
@@ -150,7 +230,13 @@ def main(argv=None):
 
     html_out = os.path.join(os.path.dirname(out) or ".", "index.html")
     with open(html_out, "w", encoding="utf-8") as f:
-        f.write(render_html(courses, term, title=args.cal_name, gate=load_gate()))
+        f.write(
+            render_html(
+                courses, term, title=args.cal_name,
+                gate=load_gate(), updated=content_updated(courses, exams),
+                exams=exams,
+            )
+        )
     print("已生成 %s：%d 门课，%d 字节" % (out, len(courses), len(text.encode("utf-8"))))
     return 0
 

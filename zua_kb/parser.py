@@ -35,6 +35,7 @@ class Course:
     room: str = ""
     note: str = ""
     raw: str = ""
+    kind: str = ""
 
 
 def _unquote(tok):
@@ -138,6 +139,10 @@ def parse_js_activities(html):
         teacher = _unquote(args[1])
         if not teacher or "join(" in teacher:
             teacher = _teacher_before(html, pos)
+        # 学校两台后端返回的教师顺序不一致，排一下序，避免每次都被当成"课表变了"
+        if teacher:
+            parts = [x.strip() for x in re.split(r"[、,，]", teacher) if x.strip()]
+            teacher = "、".join(sorted(parts))
         full_name = _unquote(args[3])
         room_raw = _unquote(args[5])
         weeks = _weeks_from_bits(_unquote(args[6]))
@@ -259,3 +264,102 @@ def parse_course_table(html):
     if courses:
         return courses
     return parse_grid(html)
+
+
+# ---------------------------------------------------------------- 考试
+
+def parse_exam_table(html_text, term_start=None):
+    """解析「我的课程 → 我的考试」页面里的考试安排表格。
+
+    返回字典列表；已安排考试的包含 week / weekday / start / end（节次）。
+    """
+    from datetime import date as _date
+
+    from lxml import html as LH
+    from .periods import slots_for_time_range
+
+    doc = LH.fromstring(html_text)
+    target, header = None, None
+    for table in doc.xpath("//table"):
+        rows = table.xpath(".//tr")
+        if not rows:
+            continue
+        cells = rows[0].xpath("./th|./td")
+        h = [_norm(c.text_content()) for c in cells]
+        if "课程名称" in h and "考试日期" in h:
+            target, header = table, h
+            break
+    if target is None:
+        return []
+
+    idx = {name: i for i, name in enumerate(header)}
+    out = []
+    seen = set()
+    for tr in target.xpath(".//tr")[1:]:
+        cells = tr.xpath("./td|./th")
+        vals = [_norm(c.text_content()) for c in cells]
+
+        def get(k):
+            i = idx.get(k)
+            return vals[i] if i is not None and i < len(vals) else ""
+
+        name = get("课程名称")
+        if not name or name in ("课程名称",):
+            continue
+
+        date_text = get("考试日期")
+        time_text = get("考试安排")
+        m = re.search(r"(\d{4})-(\d{1,2})-(\d{1,2})", date_text)
+        mt = re.search(r"(\d{1,2}):(\d{2})\s*[~～\-–—至]\s*(\d{1,2}):(\d{2})", time_text)
+
+        arranged = bool(m and mt)
+        week = weekday = 0
+        start_slot = end_slot = 0
+        date_iso = ""
+        s_time = e_time = ""
+
+        if m:
+            date_iso = "%04d-%02d-%02d" % (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+            if isinstance(term_start, str):
+                term_start = _date.fromisoformat(term_start)
+            if term_start and arranged:
+                d = _date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+                week = (d - term_start).days // 7 + 1
+                weekday = d.weekday() + 1
+        if mt:
+            s_time = "%02d:%s" % (int(mt.group(1)), mt.group(2))
+            e_time = "%02d:%s" % (int(mt.group(3)), mt.group(4))
+            if arranged:
+                start_slot, end_slot = slots_for_time_range(s_time, e_time)
+
+        key = (name, date_iso, s_time, get("考试地点"))
+        if key in seen:
+            continue
+        seen.add(key)
+
+        room = get("考试地点")
+        seat = get("考场座位号")
+        if not arranged:
+            if "未安排" in room:
+                room = ""
+            if "未安排" in seat:
+                seat = ""
+        out.append({
+            "name": name,
+            "category": get("考试类别"),
+            "form": get("考试形式"),
+            "weekText": get("考试周次与星期"),
+            "date": date_iso,
+            "startTime": s_time,
+            "endTime": e_time,
+            "room": room,
+            "seat": seat,
+            "status": get("考试情况"),
+            "note": get("其它说明"),
+            "arranged": arranged,
+            "week": week,
+            "weekday": weekday,
+            "start": start_slot,
+            "end": end_slot,
+        })
+    return out

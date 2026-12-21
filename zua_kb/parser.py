@@ -339,11 +339,10 @@ def parse_exam_table(html_text, term_start=None):
 
         room = get("考试地点")
         seat = get("考场座位号")
-        if not arranged:
-            if "未安排" in room:
-                room = ""
-            if "未安排" in seat:
-                seat = ""
+        if "未安排" in room:
+            room = "待定" if arranged else ""
+        if "未安排" in seat:
+            seat = ""
         out.append({
             "name": name,
             "category": get("考试类别"),
